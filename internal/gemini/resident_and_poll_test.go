@@ -470,7 +470,7 @@ type mockResidentRuntime struct {
 	terminateCalls atomic.Int32
 	sendBodies     []string
 	sendDone       chan struct{}
-	sendOnce       sync.Once
+	sendClosed     bool
 	mu             sync.Mutex
 	lastPrompt     string
 	lastCID        string
@@ -507,13 +507,27 @@ func (m *mockResidentRuntime) Open(context.Context, string) (ResidentChannelOpen
 	}, nil
 }
 
+func (m *mockResidentRuntime) resetSendDone() chan struct{} {
+	ch := make(chan struct{})
+	m.mu.Lock()
+	m.sendDone = ch
+	m.sendClosed = false
+	m.mu.Unlock()
+	return ch
+}
+
 func (m *mockResidentRuntime) Send(_ context.Context, _ string, body string) (int, error) {
 	m.sendCalls.Add(1)
 	m.mu.Lock()
 	m.sendBodies = append(m.sendBodies, body)
+	var done chan struct{}
+	if m.sendDone != nil && !m.sendClosed && strings.Contains(body, "ofs=1") {
+		m.sendClosed = true
+		done = m.sendDone
+	}
 	m.mu.Unlock()
-	if m.sendDone != nil && strings.Contains(body, "ofs=1") {
-		m.sendOnce.Do(func() { close(m.sendDone) })
+	if done != nil {
+		close(done)
 	}
 	return http.StatusOK, nil
 }
@@ -549,7 +563,8 @@ func TestStreamWithResidentBotGuardAndTransport(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mock := &mockResidentRuntime{sendDone: make(chan struct{})}
+	mock := &mockResidentRuntime{}
+	sendDone := mock.resetSendDone()
 	client.SetResident(mock)
 	client.bootstrap = &Bootstrap{
 		SNlM0e: "at", BL: "bl", FSID: "sid", Language: "en",
@@ -583,7 +598,7 @@ func TestStreamWithResidentBotGuardAndTransport(t *testing.T) {
 			mock.signCalls.Load(), mock.openCalls.Load(), mock.streamCalls.Load())
 	}
 	select {
-	case <-mock.sendDone:
+	case <-sendDone:
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for async resident Send call")
 	}
@@ -606,8 +621,7 @@ func TestStreamWithResidentBotGuardAndTransport(t *testing.T) {
 	}
 
 	// Non-branching continuation must pass CID but clear prqid/prsid (per official _.fxe rule).
-	mock.sendDone = make(chan struct{})
-	mock.sendOnce = sync.Once{}
+	mock.resetSendDone()
 	conv := NewConversationStateFrom(ConversationSnapshot{CID: "c_res", RID: "r_prev", RCID: "rc_prev"})
 	if err := client.Stream(context.Background(), GenerateRequest{Prompt: "follow up", Model: "gemini-4-neon", Conversation: conv}, func(Event) error {
 		return nil
@@ -622,8 +636,7 @@ func TestStreamWithResidentBotGuardAndTransport(t *testing.T) {
 	}
 
 	// Branching continuation must pass CID, RID, and RCID.
-	mock.sendDone = make(chan struct{})
-	mock.sendOnce = sync.Once{}
+	mock.resetSendDone()
 	convBranch := NewConversationStateFrom(ConversationSnapshot{CID: "c_res", RID: "r_prev", RCID: "rc_prev"})
 	if err := client.Stream(context.Background(), GenerateRequest{Prompt: "branch edit", Model: "gemini-4-neon", Conversation: convBranch, Branch: true}, func(Event) error {
 		return nil
